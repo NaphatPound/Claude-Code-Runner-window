@@ -11,6 +11,7 @@
     "cors": "^2.8.5",
     "express": "^4.21.0",
     "node-pty": "^1.0.0",
+    "node-pty-prebuilt-multiarch": "^0.10.1-pre.5",
     "uuid": "^10.0.0",
     "ws": "^8.18.0"
   }

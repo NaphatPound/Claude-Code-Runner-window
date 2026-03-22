@@ -21,6 +21,7 @@ try {
 
 // ─── Config ────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3456;
+const API_KEY = process.env.API_KEY || null; // Set API_KEY env var to require auth
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
@@ -29,14 +30,51 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
+// ─── API Key Auth Middleware ────────────────────────────────────
+function requireApiKey(req, res, next) {
+  if (!API_KEY) return next(); // No key configured → open access
+  const header = req.headers['authorization'] || '';
+  const keyHeader = req.headers['x-api-key'] || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : keyHeader;
+  if (token === API_KEY) return next();
+  return res.status(401).json({ error: 'Unauthorized: invalid or missing API key' });
+}
+
+// ─── Webhook helper ────────────────────────────────────────────
+async function fireWebhook(task) {
+  if (!task.callbackUrl) return;
+  try {
+    const https = require('https');
+    const http2 = require('http');
+    const url = new URL(task.callbackUrl);
+    const body = JSON.stringify(task.toJSON());
+    const options = {
+      hostname: url.hostname,
+      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      path: url.pathname + url.search,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+    };
+    const client = url.protocol === 'https:' ? https : http2;
+    const reqHook = client.request(options, (r) => r.resume());
+    reqHook.on('error', (e) => console.error(`[Webhook] ${task.id} failed:`, e.message));
+    reqHook.write(body);
+    reqHook.end();
+    console.log(`[Webhook] ${task.id} → ${task.callbackUrl} (status: ${task.status})`);
+  } catch (e) {
+    console.error(`[Webhook] ${task.id} bad URL:`, e.message);
+  }
+}
+
 // ─── Task Store (in-memory) ────────────────────────────────────
 const tasks = new Map();
 
 class Task {
-  constructor({ prompt, workingDir }) {
+  constructor({ prompt, workingDir, callbackUrl }) {
     this.id = uuidv4();
     this.prompt = prompt;
     this.workingDir = workingDir || process.cwd();
+    this.callbackUrl = callbackUrl || null;
     this.status = 'queued';
     this.output = '';
     this.createdAt = new Date().toISOString();
@@ -52,6 +90,7 @@ class Task {
       id: this.id,
       prompt: this.prompt,
       workingDir: this.workingDir,
+      callbackUrl: this.callbackUrl,
       status: this.status,
       output: this.output,
       createdAt: this.createdAt,
@@ -91,6 +130,7 @@ function runTask(task) {
   task.status = 'running';
   task.startedAt = new Date().toISOString();
   broadcast(task, { type: 'status', status: task.status, startedAt: task.startedAt });
+  fireWebhook(task);
 
   const shell = os.platform() === 'win32' ? 'powershell.exe' : '/bin/zsh';
 
@@ -122,19 +162,34 @@ function runTask(task) {
   let claudeReady = false;
   let outputBuffer = '';
 
+  // Completion detection state
+  let postPromptBuffer = '';
+  let claudeWorking = false;
+  let exitSent = false;
+  let completionTimer = null;
+
+  function stripAnsi(str) {
+    return str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+  }
+
+  function triggerExit() {
+    if (exitSent) return;
+    exitSent = true;
+    console.log(`[Task ${task.id}] Task complete — sending /exit`);
+    ptyProcess.write('/exit\r');
+    setTimeout(() => { ptyProcess.write('exit\r'); }, 2000);
+  }
+
   // Stream ALL output to browser via WebSocket
   ptyProcess.onData((data) => {
     task.output += data;
     outputBuffer += data;
     broadcast(task, { type: 'output', data });
 
-    // Only start watching for Claude prompts after claude command has been running a bit
-    if (!claudeReady) return;
-
     // Strip ANSI escape codes for reliable matching
-    const cleanBuffer = outputBuffer.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+    const cleanBuffer = stripAnsi(outputBuffer);
 
-    // Auto-handle "Trust this folder" prompt — send Enter to accept (Yes is default)
+    // Auto-handle "Trust this folder" prompt — always active regardless of claudeReady
     if (!trustHandled && /trust|Trust|Do you trust/i.test(cleanBuffer)) {
       trustHandled = true;
       outputBuffer = '';
@@ -145,9 +200,12 @@ function runTask(task) {
       return;
     }
 
+    // Only start watching for Claude ready prompt after claude command has been running a bit
+    if (!claudeReady) return;
+
     // Auto-send the task prompt once Claude Code is ready
     // Claude Code shows specific patterns when ready for input
-    if (!promptSent && /Tips:|What can I help|How can I help/i.test(cleanBuffer)) {
+    if (!promptSent && /Tips|bypass permissions|What can I help|How can I help/i.test(cleanBuffer)) {
       promptSent = true;
       outputBuffer = '';
       setTimeout(() => {
@@ -157,15 +215,45 @@ function runTask(task) {
           console.log(`[Task ${task.id}] Auto-typed and sent task prompt`);
         }, 300);
       }, 1000);
+      return;
+    }
+
+    // ── Completion detection ─────────────────────────────────────
+    // After prompt is sent, watch for Claude to finish and return to idle ❯ prompt
+    if (promptSent && !exitSent) {
+      postPromptBuffer += data;
+      const cleanPost = stripAnsi(postPromptBuffer);
+
+      if (!claudeWorking) {
+        // Claude starts working when substantial output accumulates (>300 chars of clean text)
+        if (cleanPost.length > 300) {
+          claudeWorking = true;
+          postPromptBuffer = '';
+          console.log(`[Task ${task.id}] Claude is working...`);
+        }
+      } else {
+        // Claude was working — look for the ❯ idle prompt returning
+        if (/❯/.test(cleanPost)) {
+          // Debounce: if no new output for 4 seconds after seeing ❯, consider done
+          if (completionTimer) clearTimeout(completionTimer);
+          completionTimer = setTimeout(() => triggerExit(), 4000);
+        } else {
+          // Still receiving output — reset to avoid premature trigger
+          if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
+          postPromptBuffer = '';
+        }
+      }
     }
   });
 
   ptyProcess.onExit(({ exitCode }) => {
+    if (completionTimer) clearTimeout(completionTimer);
     task.exitCode = exitCode;
     task.status = exitCode === 0 ? 'completed' : 'failed';
     task.finishedAt = new Date().toISOString();
     task.ptyProcess = null;
     broadcast(task, { type: 'status', status: task.status, exitCode, finishedAt: task.finishedAt });
+    fireWebhook(task);
   });
 
   // Step 1: Wait for shell to be ready, then type the claude command
@@ -198,14 +286,14 @@ function runTask(task) {
 }
 
 // ─── REST API ──────────────────────────────────────────────────
-app.post('/api/tasks', (req, res) => {
+app.post('/api/tasks', requireApiKey, (req, res) => {
   try {
-    const { prompt, workingDir } = req.body;
+    const { prompt, workingDir, callbackUrl } = req.body;
     if (!prompt || !prompt.trim()) {
       return res.status(400).json({ error: 'prompt is required' });
     }
 
-    const task = new Task({ prompt: prompt.trim(), workingDir });
+    const task = new Task({ prompt: prompt.trim(), workingDir, callbackUrl });
     tasks.set(task.id, task);
     runTask(task);
     res.status(201).json(task.toJSON());
@@ -215,20 +303,34 @@ app.post('/api/tasks', (req, res) => {
   }
 });
 
-app.get('/api/tasks', (req, res) => {
+app.get('/api/tasks', requireApiKey, (req, res) => {
   const list = Array.from(tasks.values())
     .map((t) => t.toSummary())
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   res.json(list);
 });
 
-app.get('/api/tasks/:id', (req, res) => {
+app.get('/api/tasks/:id', requireApiKey, (req, res) => {
   const task = tasks.get(req.params.id);
   if (!task) return res.status(404).json({ error: 'Task not found' });
   res.json(task.toJSON());
 });
 
-app.post('/api/tasks/:id/stop', (req, res) => {
+app.get('/api/tasks/:id/status', requireApiKey, (req, res) => {
+  const task = tasks.get(req.params.id);
+  if (!task) return res.status(404).json({ error: 'Task not found' });
+  res.json({
+    id: task.id,
+    status: task.status,
+    done: ['completed', 'failed', 'stopped'].includes(task.status),
+    exitCode: task.exitCode,
+    createdAt: task.createdAt,
+    startedAt: task.startedAt,
+    finishedAt: task.finishedAt,
+  });
+});
+
+app.post('/api/tasks/:id/stop', requireApiKey, (req, res) => {
   const task = tasks.get(req.params.id);
   if (!task) return res.status(404).json({ error: 'Task not found' });
   if (task.status !== 'running') {
@@ -243,10 +345,11 @@ app.post('/api/tasks/:id/stop', (req, res) => {
   task.finishedAt = new Date().toISOString();
   task.ptyProcess = null;
   broadcast(task, { type: 'status', status: task.status, finishedAt: task.finishedAt });
+  fireWebhook(task);
   res.json(task.toJSON());
 });
 
-app.delete('/api/tasks/:id', (req, res) => {
+app.delete('/api/tasks/:id', requireApiKey, (req, res) => {
   const task = tasks.get(req.params.id);
   if (!task) return res.status(404).json({ error: 'Task not found' });
 

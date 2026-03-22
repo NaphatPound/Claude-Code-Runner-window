@@ -2,7 +2,354 @@
 
 ## Overview
 
-Claude Code Runner is a proof-of-concept web application that provides a browser-based terminal interface for running [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) tasks remotely. Users submit prompts through a web UI, and the server spawns a real pseudo-terminal (PTY) that launches Claude Code in interactive mode — streaming the full terminal output back to the browser in real-time via WebSocket.
+Claude Code Runner is a server that lets you run [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) tasks remotely via a REST API. You submit a prompt and a working directory, the server spawns a real PTY terminal, launches Claude Code, types your prompt, streams the output in real-time via WebSocket, and automatically exits when the task is done — setting the task status to `completed`.
+
+**Base URL:** `http://<host>:3456`
+**Default port:** `3456` (set `PORT` env var to change)
+
+---
+
+## Quick Start for API Callers
+
+```js
+// 1. Create a task
+const res = await fetch('http://localhost:3456/api/tasks', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    prompt: 'Create a file hello.md with content: hello world',
+    workingDir: '/path/to/project'
+  })
+});
+const task = await res.json();
+console.log(task.id); // use this to poll or stream
+
+// 2. Poll until done
+while (true) {
+  await new Promise(r => setTimeout(r, 3000));
+  const s = await fetch(`http://localhost:3456/api/tasks/${task.id}/status`).then(r => r.json());
+  if (s.done) { console.log('Status:', s.status); break; }
+}
+
+// 3. Get full output
+const full = await fetch(`http://localhost:3456/api/tasks/${task.id}`).then(r => r.json());
+console.log(full.output); // raw terminal output (ANSI escape codes)
+```
+
+---
+
+## Authentication
+
+Optional. Set the `API_KEY` environment variable before starting the server:
+
+```bash
+API_KEY=mysecretkey node server.js
+```
+
+When set, every API request must include the key:
+
+```
+Authorization: Bearer mysecretkey
+```
+or
+```
+X-API-Key: mysecretkey
+```
+
+If `API_KEY` is not set, all endpoints are open — no header needed.
+
+**Error when key is wrong or missing:**
+```json
+{ "error": "Unauthorized: invalid or missing API key" }
+```
+
+---
+
+## REST API Reference
+
+### POST /api/tasks — Create a task
+
+Starts a new Claude Code task in the given directory.
+
+**Request body:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `prompt` | string | Yes | The instruction to send to Claude Code |
+| `workingDir` | string | No | Absolute path for Claude to work in. Defaults to server's cwd |
+| `callbackUrl` | string | No | Webhook URL — receives a POST on every status change |
+
+**Example:**
+```bash
+curl -X POST http://localhost:3456/api/tasks \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer mysecretkey" \
+  -d '{
+    "prompt": "Add a README.md to this project",
+    "workingDir": "/home/user/myproject",
+    "callbackUrl": "https://mysite.com/webhook"
+  }'
+```
+
+**Response `201`:**
+```json
+{
+  "id": "d31e97d1-4890-464b-8893-13ae91ce04e9",
+  "prompt": "Add a README.md to this project",
+  "workingDir": "/home/user/myproject",
+  "callbackUrl": "https://mysite.com/webhook",
+  "status": "running",
+  "output": "",
+  "createdAt": "2026-03-23T10:00:00.000Z",
+  "startedAt": "2026-03-23T10:00:00.001Z",
+  "finishedAt": null,
+  "exitCode": null
+}
+```
+
+**Task status values:**
+
+| Status | Meaning |
+|--------|---------|
+| `queued` | Created, not started yet |
+| `running` | Claude Code is executing |
+| `completed` | Claude finished and exited cleanly (exit code 0) |
+| `failed` | Exited with non-zero code or spawn error |
+| `stopped` | Manually stopped via the stop endpoint |
+
+---
+
+### GET /api/tasks/:id/status — Check if done ⭐
+
+Lightweight poll — returns only status fields, no terminal output. **Use this for polling.**
+
+```
+GET /api/tasks/:id/status
+```
+
+**Response `200`:**
+```json
+{
+  "id": "d31e97d1-...",
+  "status": "completed",
+  "done": true,
+  "exitCode": 0,
+  "createdAt": "2026-03-23T10:00:00.000Z",
+  "startedAt": "2026-03-23T10:00:00.001Z",
+  "finishedAt": "2026-03-23T10:02:30.000Z"
+}
+```
+
+`done: true` when status is `completed`, `failed`, or `stopped`.
+
+```js
+const { done, status } = await fetch(`/api/tasks/${id}/status`).then(r => r.json());
+if (done) console.log('Finished:', status);
+```
+
+---
+
+### GET /api/tasks/:id — Get full task with output
+
+```
+GET /api/tasks/:id
+```
+
+**Response `200`:**
+```json
+{
+  "id": "d31e97d1-...",
+  "prompt": "Add a README.md to this project",
+  "workingDir": "/home/user/myproject",
+  "callbackUrl": null,
+  "status": "completed",
+  "output": "...(raw terminal output with ANSI codes)...",
+  "createdAt": "2026-03-23T10:00:00.000Z",
+  "startedAt": "2026-03-23T10:00:00.001Z",
+  "finishedAt": "2026-03-23T10:02:30.000Z",
+  "exitCode": 0
+}
+```
+
+Note: `output` contains raw terminal bytes including ANSI escape codes. To get plain text, strip them:
+```js
+const plain = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+```
+
+---
+
+### GET /api/tasks — List all tasks
+
+Returns all tasks sorted newest first. `output` is excluded from list responses.
+
+```
+GET /api/tasks
+```
+
+**Response `200`:**
+```json
+[
+  {
+    "id": "d31e97d1-...",
+    "prompt": "Add a README.md...",
+    "status": "completed",
+    "createdAt": "...",
+    "startedAt": "...",
+    "finishedAt": "..."
+  }
+]
+```
+
+---
+
+### POST /api/tasks/:id/stop — Stop a running task
+
+```
+POST /api/tasks/:id/stop
+```
+
+Kills the PTY process. Sets status to `stopped`.
+
+**Response `200`:** updated task object
+**Response `400`:** `{ "error": "Task is not running" }`
+
+---
+
+### DELETE /api/tasks/:id — Delete a task
+
+```
+DELETE /api/tasks/:id
+```
+
+Kills PTY if running, removes task from memory.
+
+**Response `200`:** `{ "success": true }`
+
+---
+
+## Webhooks
+
+Pass `callbackUrl` when creating a task to receive a `POST` on every status change (`running` → `completed` / `failed` / `stopped`).
+
+**Payload** — same as the full task object:
+```json
+{
+  "id": "d31e97d1-...",
+  "status": "completed",
+  "done": false,
+  "output": "...",
+  "exitCode": 0,
+  ...
+}
+```
+
+Your endpoint must accept `POST` with `Content-Type: application/json`. The server does not retry on failure.
+
+---
+
+## Real-time Streaming via WebSocket
+
+Connect to `ws://<host>:3456` to stream terminal output live.
+
+```js
+const ws = new WebSocket('ws://localhost:3456');
+
+ws.onopen = () => {
+  ws.send(JSON.stringify({ type: 'subscribe', taskId: 'd31e97d1-...' }));
+};
+
+ws.onmessage = ({ data }) => {
+  const msg = JSON.parse(data);
+  if (msg.type === 'output') process.stdout.write(msg.data); // raw terminal bytes
+  if (msg.type === 'status') console.log('Status:', msg.status);
+};
+```
+
+**Messages you can send:**
+
+| type | fields | description |
+|------|--------|-------------|
+| `subscribe` | `taskId` | Start receiving updates for a task |
+| `unsubscribe` | — | Stop receiving updates |
+| `input` | `data` | Send keyboard input to the PTY |
+| `resize` | `cols`, `rows` | Resize the terminal |
+
+**Messages you receive:**
+
+| type | fields | description |
+|------|--------|-------------|
+| `status` | `status`, `startedAt?`, `finishedAt?`, `exitCode?` | Task status changed |
+| `output` | `data` | Raw terminal output chunk (ANSI codes included) |
+
+---
+
+## How Task Execution Works
+
+Understanding this helps you write reliable prompts:
+
+1. Server spawns `powershell.exe` (Windows) or `bash` (Linux/macOS) in `workingDir`
+2. After 1 second, types `claude --dangerously-skip-permissions` and presses Enter
+3. Waits for the Claude Code welcome screen (`Tips for getting started`)
+4. Types your `prompt` and presses Enter
+5. Watches for Claude to finish — detected when the `❯` idle prompt returns after activity
+6. Sends `/exit` to Claude Code, then `exit` to the shell
+7. PTY exits → status set to `completed`
+
+**Typical time to first output:** 5–15 seconds (shell startup + Claude Code startup)
+**Fallback:** If ready-prompt detection fails, prompt is sent after 15 seconds anyway
+
+---
+
+## Full Example: Create, Poll, Get Output
+
+```js
+const BASE = 'http://localhost:3456';
+const HEADERS = {
+  'Content-Type': 'application/json',
+  // 'Authorization': 'Bearer mysecretkey',  // uncomment if API_KEY is set
+};
+
+async function runClaudeTask(prompt, workingDir) {
+  // Create task
+  const task = await fetch(`${BASE}/api/tasks`, {
+    method: 'POST',
+    headers: HEADERS,
+    body: JSON.stringify({ prompt, workingDir }),
+  }).then(r => r.json());
+
+  console.log(`Task ${task.id} started`);
+
+  // Poll /status every 5 seconds
+  while (true) {
+    await new Promise(r => setTimeout(r, 5000));
+    const s = await fetch(`${BASE}/api/tasks/${task.id}/status`, { headers: HEADERS }).then(r => r.json());
+    console.log(`[${s.status}]`);
+    if (s.done) break;
+  }
+
+  // Fetch full output
+  const result = await fetch(`${BASE}/api/tasks/${task.id}`, { headers: HEADERS }).then(r => r.json());
+
+  // Strip ANSI codes for readable text
+  const plainOutput = result.output
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/\x1b\][^\x07]*\x07/g, '');
+
+  console.log('Output:\n', plainOutput);
+  return result;
+}
+
+runClaudeTask('Create a hello.md file with content: hello world', 'G:/myproject');
+```
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PORT` | `3456` | Port the server listens on |
+| `API_KEY` | *(none)* | If set, all API requests require this key |
 
 ---
 
@@ -10,154 +357,36 @@ Claude Code Runner is a proof-of-concept web application that provides a browser
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│  Browser (Frontend)                                          │
-│  ┌──────────┐  ┌──────────────────┐  ┌────────────────────┐ │
-│  │ Sidebar   │  │ xterm.js Terminal │  │ Task Modal (Form)  │ │
-│  │ Task List │  │ (live PTY output) │  │ prompt + workDir   │ │
-│  └─────┬────┘  └────────┬─────────┘  └──────────┬─────────┘ │
-│        │                │ WebSocket               │ REST API  │
-└────────┼────────────────┼─────────────────────────┼──────────┘
-         │                │                         │
-─────────┼────────────────┼─────────────────────────┼──────────
-         │                │                         │
-┌────────┼────────────────┼─────────────────────────┼──────────┐
-│  Server (Backend)       │                         │          │
-│  ┌─────┴────────────────┴─────────────────────────┴───────┐  │
-│  │ Express.js + WebSocket Server (ws)                     │  │
-│  │ ┌────────────────────────────────────────────────────┐ │  │
-│  │ │ Task Manager (in-memory Map)                       │ │  │
-│  │ │  - Create / List / Get / Stop / Delete tasks       │ │  │
-│  │ └───────────────────────┬────────────────────────────┘ │  │
-│  │                         │                              │  │
-│  │ ┌───────────────────────▼────────────────────────────┐ │  │
-│  │ │ node-pty (Pseudo-Terminal)                         │ │  │
-│  │ │  1. Spawns shell (powershell / bash)               │ │  │
-│  │ │  2. Types: claude --dangerously-skip-permissions   │ │  │
-│  │ │  3. Types the user's prompt                        │ │  │
-│  │ │  4. Streams all output back via WebSocket          │ │  │
-│  │ └───────────────────────────────────────────────────-┘ │  │
-│  └────────────────────────────────────────────────────────┘  │
+│  Browser / API Client                                        │
+│  REST calls (/api/tasks)    WebSocket (ws://host:3456)       │
+└────────────────────┬──────────────────────┬──────────────────┘
+                     │                      │
+┌────────────────────▼──────────────────────▼──────────────────┐
+│  Express.js + WebSocket Server                               │
+│  ┌───────────────────────────────────────────────────────┐   │
+│  │  Task Manager (in-memory Map)                         │   │
+│  │  POST /api/tasks → creates Task, calls runTask()      │   │
+│  │  GET  /api/tasks/:id/status → { done, status, ... }   │   │
+│  │  GET  /api/tasks/:id        → full task + output      │   │
+│  └───────────────────────┬───────────────────────────────┘   │
+│                           │                                   │
+│  ┌───────────────────────▼───────────────────────────────┐   │
+│  │  node-pty (PTY Process)                               │   │
+│  │  1. Spawn shell in workingDir                         │   │
+│  │  2. Type: claude --dangerously-skip-permissions       │   │
+│  │  3. Detect welcome screen → type prompt               │   │
+│  │  4. Stream output → WebSocket + store in task.output  │   │
+│  │  5. Detect completion → send /exit → status=completed │   │
+│  └───────────────────────────────────────────────────────┘   │
 └──────────────────────────────────────────────────────────────┘
 ```
 
----
-
 ## Technology Stack
 
-### Backend
-
-| Technology | Version | Purpose |
-|---|---|---|
-| **Node.js** | — | Runtime environment |
-| **Express.js** | ^4.21.0 | HTTP server, REST API, static file serving |
-| **ws** | ^8.18.0 | WebSocket server for real-time bidirectional communication |
-| **node-pty** | ^1.0.0 | Spawns real pseudo-terminals (PTY) to run interactive CLI programs |
-| **uuid** | ^10.0.0 | Generates unique task IDs |
-| **cors** | ^2.8.5 | Cross-Origin Resource Sharing middleware |
-
-### Frontend
-
-| Technology | Version | Purpose |
-|---|---|---|
-| **xterm.js** | 5.5.0 | Full terminal emulator in the browser (renders ANSI escape codes, colors, cursor) |
-| **xterm-addon-fit** | 0.10.0 | Auto-fits the terminal to its container size |
-| **xterm-addon-web-links** | 0.11.0 | Makes URLs in the terminal clickable |
-| **Vanilla JavaScript** | ES6+ | Frontend logic — no framework (single `app.js` file) |
-| **CSS3** | — | Custom dark theme with CSS variables, glassmorphism, animations |
-| **Google Fonts** | — | Inter (UI text) + JetBrains Mono (terminal / code) |
-
----
-
-## Project Structure
-
-```
-poc-backend-run-claude-code/
-├── server.js              # Backend — Express + WebSocket + PTY spawning
-├── package.json           # Dependencies and scripts
-├── public/                # Static frontend (served by Express)
-│   ├── index.html         # Main HTML — sidebar, terminal, modal
-│   ├── style.css          # Dark theme styles (CSS variables)
-│   └── app.js             # Frontend logic — xterm.js, WebSocket, REST calls
-└── node_modules/          # Installed dependencies
-```
-
----
-
-## How It Works
-
-### 1. User submits a task
-The browser sends a `POST /api/tasks` request with a `prompt` and optional `workingDir`.
-
-### 2. Server spawns a PTY
-The server creates an in-memory `Task` object and spawns a real pseudo-terminal using `node-pty`:
-- On Windows: `powershell.exe`
-- On Linux/macOS: `bash`
-
-### 3. Server types commands into the PTY
-After a 1-second delay (for the shell to initialize), the server writes:
-```
-claude --dangerously-skip-permissions
-```
-Then after another 3-second delay (for Claude Code to start), it writes the user's prompt followed by Enter — simulating a human typing.
-
-### 4. Output streams to the browser
-All PTY output (including ANSI colors, cursor movement, and Claude Code's interactive UI) is captured and broadcast to subscribed WebSocket clients. The browser's xterm.js terminal renders this output exactly as it would appear in a native terminal.
-
-### 5. Bidirectional input
-The browser terminal also forwards keyboard input back to the server PTY via WebSocket (`type: 'input'`), allowing real interactive control of the Claude Code session.
-
----
-
-## REST API
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/tasks` | Create and start a new task. Body: `{ prompt, workingDir? }` |
-| `GET` | `/api/tasks` | List all tasks (summary, sorted by newest first) |
-| `GET` | `/api/tasks/:id` | Get full task details including output |
-| `POST` | `/api/tasks/:id/stop` | Stop a running task (kills the PTY process) |
-| `DELETE` | `/api/tasks/:id` | Delete a task (kills PTY if running, removes from memory) |
-
----
-
-## WebSocket Protocol
-
-The client connects to `ws://<host>:<port>` and exchanges JSON messages:
-
-### Client → Server
-
-| Type | Payload | Description |
-|---|---|---|
-| `subscribe` | `{ type: "subscribe", taskId: "..." }` | Subscribe to a task's output stream |
-| `unsubscribe` | `{ type: "unsubscribe" }` | Unsubscribe from current task |
-| `input` | `{ type: "input", data: "..." }` | Send keyboard input to the PTY |
-
-### Server → Client
-
-| Type | Payload | Description |
-|---|---|---|
-| `status` | `{ type: "status", status: "running" }` | Task status change (queued/running/completed/failed/stopped) |
-| `output` | `{ type: "output", data: "..." }` | Raw terminal output (ANSI escape codes included) |
-
----
-
-## Running
-
-```bash
-# Install dependencies
-npm install
-
-# Start the server
-npm start
-```
-
-The server starts on `http://localhost:3456` by default. Set the `PORT` environment variable to change it.
-
----
-
-## Key Design Decisions
-
-- **node-pty over child_process**: A real PTY is required because Claude Code uses an interactive TUI with colors, cursor positioning, and keyboard input. A simple `child_process.spawn` would not preserve the interactive experience.
-- **No frontend framework**: The UI is intentionally built with vanilla JS to keep the POC lightweight with zero build steps.
-- **In-memory task store**: Tasks are stored in a `Map` — restarting the server clears all history. This is acceptable for a POC.
-- **`--dangerously-skip-permissions`**: The flag is used so Claude Code runs without interactive permission prompts, enabling fully automated execution.
+| Package | Version | Purpose |
+|---------|---------|---------|
+| `express` | ^4.21.0 | HTTP server and REST API |
+| `ws` | ^8.18.0 | WebSocket server |
+| `node-pty` | ^1.0.0 | Spawn real pseudo-terminal |
+| `uuid` | ^10.0.0 | Generate unique task IDs |
+| `cors` | ^2.8.5 | Cross-origin headers |
